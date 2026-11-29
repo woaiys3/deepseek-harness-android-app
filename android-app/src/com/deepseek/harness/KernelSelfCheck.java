@@ -53,6 +53,8 @@ public final class KernelSelfCheck {
         public final List<String> details = new ArrayList<String>();
         public final List<String> nextSteps = new ArrayList<String>();
         public final List<String> samples = new ArrayList<String>();
+        /** 「不符/读不了」文件的完整相对路径（账本里最多 200 条，排查用；不显示在首屏）。 */
+        public final List<String> mismatchPaths = new ArrayList<String>();
 
         /** 单行摘要（控制台/账本共用）。 */
         public String summary() {
@@ -86,6 +88,11 @@ public final class KernelSelfCheck {
             for (int i = 0; i < samples.size(); i++) {
                 if (i > 0) sb.append(",");
                 sb.append("\"").append(esc(samples.get(i))).append("\"");
+            }
+            sb.append("],\"mismatchPaths\":[");
+            for (int i = 0; i < mismatchPaths.size(); i++) {
+                if (i > 0) sb.append(",");
+                sb.append("\"").append(esc(mismatchPaths.get(i))).append("\"");
             }
             sb.append("],\"nextSteps\":[");
             for (int i = 0; i < nextSteps.size(); i++) {
@@ -258,6 +265,7 @@ public final class KernelSelfCheck {
                 long size = f.length();
                 if (size != m[0]) {
                     r.mismatch++;
+                    if (r.mismatchPaths.size() < 200) r.mismatchPaths.add(rel + "\t清单 " + m[0] + " / 实际 " + size);
                     if (r.samples.size() < 12) r.samples.add("大小不符：" + shortPath(rel) + "（清单 " + m[0] + " / 实际 " + size + "）");
                     continue;
                 }
@@ -266,12 +274,14 @@ public final class KernelSelfCheck {
                 r.hashed++;
                 if (got == null || got.length() == 0) {
                     r.nullHash++;
+                    if (r.mismatchPaths.size() < 200) r.mismatchPaths.add(rel + "\t读不了");
                     if (r.samples.size() < 12) r.samples.add("读不了（权限/损坏）：" + shortPath(rel));
                     continue;
                 }
                 String want = hashes.get(rel);
                 if (want != null && !want.equalsIgnoreCase(got)) {
                     r.mismatch++;
+                    if (r.mismatchPaths.size() < 200) r.mismatchPaths.add(rel + "\tsha256 " + got.substring(0, 8) + "… ≠ " + want.substring(0, 8) + "…");
                     if (r.samples.size() < 12) r.samples.add("内容不符：" + shortPath(rel) + "（sha256 " + got.substring(0, 8) + "… ≠ " + want.substring(0, 8) + "…）");
                 }
             }

@@ -498,8 +498,9 @@ function apply(ctx) {
       name: "android_vscreen_see",
       description:
         "截取虚拟屏当前画面并把截图作为图片发送给模型查看（server ImageReader 抓帧，无需 MediaProjection 弹窗）。" +
-        "返回 screenW/H（虚拟屏逻辑尺寸）与 scaleX/Y；截图上量到的像素 (px,py) → 虚拟屏坐标 = (px×scaleX, py×scaleY)。" +
-        "适合 Unity/游戏等无控件界面。建议 grid:true 叠加 4×4 网格按行列定位。" +
+        "**定位优先用分数坐标**：图上横/纵坐标 ÷ 截图宽/高 = fx/fy（0~1），直接传给 android_vscreen_tap(fx,fy) / android_vscreen_swipe(fx1,fy1,fx2,fy2)，" +
+        "与截图被模型缩放/压扁无关，不需要像素换算。需要绝对像素时返回 screenW/H、imageW/H 与 scaleX/Y。 " +
+        "适合 Unity/游戏等无控件界面。grid:true 会叠加 4×4 网格并在格子上标列号/行号（A–D / 1–4），按格子定位最稳。" +
         "截图失败时返回 errorCode（no_display=没建屏 / not_rendered=还没首帧 / no_frame=曾经有帧但现在抓不到）" +
         "并提供 hasFrame、displayId、hint；可传 waitMs 让它等首帧（避免自己 sleep 后反复重试）。",
       parameters: {
@@ -555,14 +556,21 @@ function apply(ctx) {
             if (value.hint) lines.push("提示：" + value.hint);
             return [{ type: "text", text: lines.join("\n") }];
           }
+          const ratioMismatch = value.imageW > 0 && value.imageH > 0 &&
+            Math.abs(value.screenW / value.imageW - value.screenH / value.imageH) > 0.01;
           const meta = [
             `虚拟屏截图, ${value.image.mediaType}, ${value.image.width}x${value.image.height} px, ${value.image.bytes} bytes`,
-            `虚拟屏尺寸 ${value.screenW}x${value.screenH}, 截图尺寸 ${value.imageW}x${value.imageH}, scaleX=${value.scaleX} scaleY=${value.scaleY}${value.grid ? `, 已叠加 ${value.grid}x${value.grid} 网格` : ""}`,
-            "图上像素 (px,py) → 虚拟屏坐标 = (px×scaleX, py×scaleY)；分数坐标 fx=px/imageW, fy=py/imageH"
-          ].join("\n");
+            `虚拟屏尺寸 ${value.screenW}x${value.screenH}, 截图尺寸 ${value.imageW}x${value.imageH}, scaleX=${value.scaleX} scaleY=${value.scaleY}${value.grid ? `, 已叠加 ${value.grid}x${value.grid} 网格（格子标了列/行与像素起点）` : ""}`,
+            "**推荐直接传分数坐标**：fx = 图上横坐标 / 截图宽, fy = 图上纵坐标 / 截图高（都是 0~1）。" +
+              "android_vscreen_tap 传 {fx,fy}、android_vscreen_swipe 传 {fx1,fy1,fx2,fy2} —— " +
+              "分数坐标与截图被模型侧缩放/压扁无关，**不需要做任何像素换算**。",
+            "只有确定截图与虚拟屏同尺寸时，才用绝对像素：虚拟屏坐标 = (px×scaleX, py×scaleY)"
+          ];
+          if (ratioMismatch) meta.push("⚠ 截图比例与虚拟屏尺寸比例不一致（截图被旋转或缩放）：务必用分数坐标，或开 grid:true 按格子定位。");
+          const metaText = meta.join("\n");
           return [{
             type: "text",
-            text: `<path>${value.path}</path>\n<type>image</type>\n<content>\n${meta}\n</content>`
+            text: `<path>${value.path}</path>\n<type>image</type>\n<content>\n${metaText}\n</content>`
           }, {
             type: "image",
             attachment: {
@@ -582,12 +590,13 @@ function apply(ctx) {
           return { ok: false, error: "cannot screenshot: no attachment service is mounted" };
         }
         const waitMs = Math.max(0, Math.min(5000, Math.round(Number(args.waitMs) || 0)));
+        const gridCells = args.grid === true ? 4 : 0;
         const t0 = Date.now();
         let last = null;
         let attempts = 0;
         for (;;) {
           attempts++;
-          const r = await vsReq("/vscreen/see", 12000);
+          const r = await vsReq("/vscreen/see" + (gridCells > 0 ? "?grid=" + gridCells : ""), 12000);
           if (r.ok && r.path) {
             let data;
             try {
@@ -607,7 +616,7 @@ function apply(ctx) {
                 imageH: typeof r.imageH === "number" ? r.imageH : 0,
                 scaleX: typeof r.scaleX === "number" ? r.scaleX : 1,
                 scaleY: typeof r.scaleY === "number" ? r.scaleY : 1,
-                grid: 0,
+                grid: typeof r.grid === "number" ? r.grid : 0,
                 hasFrame: true,
                 waitedMs: Date.now() - t0,
                 attempts,
@@ -665,10 +674,13 @@ function apply(ctx) {
   // 5) 点击
   ctx.tools.register(defineTool({
     name: "android_vscreen_tap",
-    description: "在虚拟屏上点击（绝对像素坐标，来自 android_vscreen_see 截图 ×scaleX/Y）。",
+    description: "在虚拟屏上点击。**推荐传分数坐标 fx/fy（0~1，图上位置÷截图宽高）** —— 与截图缩放无关，不用换算；" +
+      "只有截图与虚拟屏同尺寸时才用绝对像素 x/y。",
     parameters: {
-      x: { type: "number", description: "点击 x", required: true },
-      y: { type: "number", description: "点击 y", required: true }
+      fx: { type: "number", description: "分数 x（0~1，相对虚拟屏宽度；推荐）" },
+      fy: { type: "number", description: "分数 y（0~1，相对虚拟屏高度；推荐）" },
+      x: { type: "number", description: "绝对像素 x（可选，仅当截图与虚拟屏同尺寸时用）" },
+      y: { type: "number", description: "绝对像素 y（可选，仅当截图与虚拟屏同尺寸时用）" }
     },
     output: {
       schema: {
@@ -679,13 +691,21 @@ function apply(ctx) {
       render: renderOp
     },
     async execute(args) {
-      const x = Math.round(Number(args.x));
-      const y = Math.round(Number(args.y));
-      if (!Number.isFinite(x) || !Number.isFinite(y)) return { ok: false, error: "坐标无效" };
       const id = await getDisplayId();
       if (id < 0) return { ok: false, error: "虚拟屏未创建，请先调用 android_vscreen_create" };
+      const has = (v) => Number.isFinite(Number(v));
+      let qs;
+      if (has(args.fx) && has(args.fy)) {
+        const fx = Math.min(1, Math.max(0, Number(args.fx)));
+        const fy = Math.min(1, Math.max(0, Number(args.fy)));
+        qs = `fx=${fx}&fy=${fy}`;
+      } else if (has(args.x) && has(args.y)) {
+        qs = `x=${Math.round(Number(args.x))}&y=${Math.round(Number(args.y))}`;
+      } else {
+        return { ok: false, error: "需要 (fx,fy) 分数坐标（0~1，推荐）或 (x,y) 绝对像素" };
+      }
       // 走特权服务端 HTTP（服务端本身是 shell uid，不依赖插件的 rish 通道）
-      const r = await vsReq(`/vscreen/tap?x=${x}&y=${y}`, 8000);
+      const r = await vsReq(`/vscreen/tap?${qs}`, 8000);
       return r.ok ? { ok: true } : { ok: false, error: r.error || "点击失败" };
     }
   }));
@@ -693,12 +713,16 @@ function apply(ctx) {
   // 6) 滑动
   ctx.tools.register(defineTool({
     name: "android_vscreen_swipe",
-    description: "在虚拟屏上滑动（绝对像素坐标，起点→终点）。",
+    description: "在虚拟屏上滑动。**推荐传分数坐标 fx1/fy1/fx2/fy2（0~1）**，与截图缩放无关；只有截图与虚拟屏同尺寸时才用绝对像素。",
     parameters: {
-      x1: { type: "number", description: "起点 x", required: true },
-      y1: { type: "number", description: "起点 y", required: true },
-      x2: { type: "number", description: "终点 x", required: true },
-      y2: { type: "number", description: "终点 y", required: true },
+      fx1: { type: "number", description: "起点分数 x（0~1，推荐）" },
+      fy1: { type: "number", description: "起点分数 y（0~1，推荐）" },
+      fx2: { type: "number", description: "终点分数 x（0~1，推荐）" },
+      fy2: { type: "number", description: "终点分数 y（0~1，推荐）" },
+      x1: { type: "number", description: "起点绝对像素 x（可选）" },
+      y1: { type: "number", description: "起点绝对像素 y（可选）" },
+      x2: { type: "number", description: "终点绝对像素 x（可选）" },
+      y2: { type: "number", description: "终点绝对像素 y（可选）" },
       durationMs: { type: "number", description: "滑动时长毫秒（缺省 300）" }
     },
     output: {
@@ -710,12 +734,21 @@ function apply(ctx) {
       render: renderOp
     },
     async execute(args) {
-      const nums = [args.x1, args.y1, args.x2, args.y2].map(Number);
-      if (nums.some((n) => !Number.isFinite(n))) return { ok: false, error: "坐标无效" };
-      const dur = Math.max(0, Math.round(Number(args.durationMs) || 300));
       const id = await getDisplayId();
       if (id < 0) return { ok: false, error: "虚拟屏未创建，请先调用 android_vscreen_create" };
-      const r = await vsReq(`/vscreen/swipe?x1=${Math.round(nums[0])}&y1=${Math.round(nums[1])}&x2=${Math.round(nums[2])}&y2=${Math.round(nums[3])}&dur=${dur}`, 12000);
+      const has = (v) => Number.isFinite(Number(v));
+      const clamp01 = (v) => Math.min(1, Math.max(0, Number(v)));
+      let qs;
+      if (has(args.fx1) && has(args.fy1) && has(args.fx2) && has(args.fy2)) {
+        qs = `fx1=${clamp01(args.fx1)}&fy1=${clamp01(args.fy1)}&fx2=${clamp01(args.fx2)}&fy2=${clamp01(args.fy2)}`;
+      } else if (has(args.x1) && has(args.y1) && has(args.x2) && has(args.y2)) {
+        qs = `x1=${Math.round(Number(args.x1))}&y1=${Math.round(Number(args.y1))}` +
+          `&x2=${Math.round(Number(args.x2))}&y2=${Math.round(Number(args.y2))}`;
+      } else {
+        return { ok: false, error: "需要 (fx1,fy1,fx2,fy2) 分数坐标（0~1，推荐）或 (x1,y1,x2,y2) 绝对像素" };
+      }
+      const dur = Math.max(0, Math.round(Number(args.durationMs) || 300));
+      const r = await vsReq(`/vscreen/swipe?${qs}&dur=${dur}`, 12000);
       return r.ok ? { ok: true } : { ok: false, error: r.error || "滑动失败" };
     }
   }));

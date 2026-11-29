@@ -6,7 +6,31 @@
 ![Stars](https://img.shields.io/github/stars/woaiys3/deepseek-harness-android-app)
 ![Release](https://img.shields.io/github/v/release/woaiys3/deepseek-harness-android-app)
 
-## 🆕 最新版本 v1.20.1（2026-10-18）
+## 🆕 最新版本 v2.0（2026-11-29）
+
+> 版本号从 1.20.1 直接跳到 **2.0**（versionCode 58）。**GitHub 账号此前被冻结**，这期间攒下的改动一次性补发 ——
+> 所以这是一次「大版本」，不是小补丁。可直接覆盖安装，配置 / 会话 / 插件都不丢。
+
+本版最关键的三件事：
+
+1. **内核升到上游最新 `0.2.2-rc.5`**（旧法重建：hoisted 布局、0 原生模块、19 个补丁文件全部重新落地）。
+   APK 体积 162 MB → **194 MB（+20%）**，来源是上游新增 27 个特性包各自带的嵌套依赖（已量化，无安全瘦身空间）。
+2. **AI 点它自己截图里看见的东西，不用再换算坐标了**：虚拟屏截图**如实回报缩放系数**（`scaleX/scaleY`、`status.frameW/frameH`），
+   并提供**分数坐标** `fx/fy`（0~1）—— 模型把图缩放、压扁都不影响命中；`see?grid=4` 会真的画 4×4 网格 + 行列编号。
+3. **三个真缺陷修掉了**（真机撞出来的）：
+   - 「全量解压被打断 → 混装树自锁」→ 引擎反复起不来的真根因（`Cannot find package` / `does not provide an export`），
+     现在解压前会先清完成标记，升级后**自动自愈**；顺带修掉「重新解压把 `dshhome/cordis.patch.yml` 覆盖回出厂」导致的白屏 / 欢迎语重弹。
+   - 「账号登录页黑屏 / 白屏」→ 登录链接是前端 `window.open` 打开的新窗口，App 的 WebView 把它**静默丢弃**了；
+     现在**非本机引擎的网页一律交给系统浏览器**，登录完自动回填（没有浏览器时退回 App 内，不会「点了没反应」）。
+   - 「带网格截图把虚拟屏核心打崩」→ `app_process` 里 `Canvas.drawText` 首次调用就断言 abort；
+     行列编号改成 **3×5 方块点阵**（纯矩形绘制），核心指纹升到 **`vs116-20261129`**。
+
+**真机验证**：出厂 profile 全新解压后 **内核自检全量校验（逐个 sha256）= 清单 38774 / 树 38775 / 缺失 0 / 不符 0 /
+清单外 1（用户区，只报不动）**；虚拟屏专项 **16 PASS / 0 FAIL**（网格真的画出来、截图尺寸==屏幕、分数坐标 tap/swipe 真生效）；
+三套包 `verify-v1193.sh` 各 **109 PASS / 0 FAIL**。
+下载与完整说明见 [Releases](https://github.com/woaiys3/deepseek-harness-android-app/releases/tag/v2.0)。
+
+## 📜 历史版本 v1.20.1（2026-10-18）
 
 本版在 v1.20.0（内核 **0.2.1-rc.2**）基础上，把**五个自研插件**逐个走完「真实使用 → 让设备上的 AI 提 3 条改进 → 采纳/不采纳 → 改 → 重编 → 真机验证」闭环：
 
@@ -43,7 +67,7 @@
 - 🔐 **Shizuku 通道改走 App 进程**（v1.13.1+）：特权命令执行从“引擎内 `rish` 子进程”改为**经 App 进程内的 Shizuku API**（新增本地 `/shell` 路由 + 随机令牌鉴权），根治手机上偶发的 `Request timeout. The connection between the current app … and Shizuku app …`
 - ⏰ **前台保活**（v1.4.0）：AI 干活时挂后台/锁屏不被杀，任务完成推送通知
 - 🔔 **AI 发通知**（v1.4.0）：只需通知权限，任务完成/需要关注时推送到通知栏
-- 🧠 **完整 DSH 内核**：`@deepseek-ai/dsh` **0.2.1-rc.2**（v1.20.0 升级，上游当前 next），保留插件生态 + RPC API，前端用 DSH 原生界面
+- 🧠 **完整 DSH 内核**：`@deepseek-ai/dsh` **0.2.2-rc.5**（v2.0 升级，上游当前 latest），保留插件生态 + RPC API，前端用 DSH 原生界面
 - 🐍 **内置 Python 3.14.6 + pip**（v1.16.0/1.16.1）：AI 可直接写脚本做数据处理、解析、统计；`pip install` 可用、`venv` 可用，**免安装免配置**
 - 📦 **内置 npm / npx 11.20.0**（v1.16.0/1.16.1）：AI 可自己装 node 包，装出来的 CLI **可直接执行**（已适配 Android 没有 `/usr/bin/env` 这件事）
 - 🔌 **插件三条输入全通**（v1.15.3→v1.15.8）：本地目录 / 包名 / **GitHub 地址** —— 内置 pnpm 与 git 2.55.0，并把 curl / git 的证书链修好（启动时用系统 CA 合成 bundle）

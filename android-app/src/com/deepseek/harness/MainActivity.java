@@ -137,6 +137,19 @@ public class MainActivity extends Activity {
         // v1.15.9:dsh-app-boot 打了「插件 warn 落盘」补丁（$DSH_HOME/logs/plugins.log）。
         // 必须加白名单，否则同内核版本下 fast 同步不会覆盖它，补丁形同没打。
         "dshroot/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-app-boot/lib/index.js",
+        // 0.2.2 内核升级（本轮）：补丁面搬到了这些包/文件，必须随 APK 覆盖。
+        // 同内核版本 fast 同步不会覆盖它们 → 旧文件会一直挡住修复。
+        "dshroot/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-util-ripgrep/lib/index.js",
+        "dshroot/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-api-session-controller/lib/index.js",
+        "dshroot/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/node-addon-system/lib/flock.js",
+        "dshroot/lib/node_modules/@deepseek-ai/dsh/node_modules/node-addon-require-builtin/lib/index.js",
+        // 0.2.2 内核升级（第二轮）：上游把「账号 / 账号控制器 / Office 转 PDF」三个插件
+        // 从 dsh 的依赖里摘了出去，但 0.2.2 的 web profile 会 import 它们 →
+        // 包里不带就是 Cannot find package、引擎拒启（真机实测）。三个包都是纯 JS（无原生模块）。
+        // 必须进白名单：同内核版本 fast 同步只写白名单，否则新包永远进不了树。
+        "dshroot/lib/node_modules/@deepseek-ai/dsh-deepseek-account-platform/",
+        "dshroot/lib/node_modules/@deepseek-ai/dsh-api-account-controller/",
+        "dshroot/lib/node_modules/@deepseek-ai/dsh-office-to-pdf/",
         "dshroot/lib/node_modules/@deepseek-ai/dsh/package.json"
     };
     // 外部 dshroot 解压完成标记（App 在 dshroot 补齐后写入；清空/重置时随目录删除）。
@@ -303,9 +316,25 @@ public class MainActivity extends Activity {
         ws.setBuiltInZoomControls(false);
         ws.setDisplayZoomControls(false);
         ws.setTextZoom(100);
+        // v1.20.2-login-newwindow：不开这个开关，onCreateWindow 永远不会被回调，
+        // window.open 会被 Chromium **静默丢弃**（DeepSeek 账号登录就是这么打不开的）。
+        ws.setSupportMultipleWindows(true);
         webView.setBackgroundColor(chromeBg()); // v1.13.11:跟随主题（浅色模式下不再是深色闪屏）
         checkWebViewCompat(); // WebView 兼容检测：老内核提示引导（DSH 前端需 Chromium 80+）
         webView.setWebViewClient(new android.webkit.WebViewClient() {
+            // v1.20.2-login-newwindow：外部网页一律交给系统浏览器（登录授权页要在真浏览器里走完），
+            // 只有本机引擎（127.0.0.1 / localhost）留在 WebView 里。
+            @Override
+            public boolean shouldOverrideUrlLoading(android.webkit.WebView v,
+                                                    android.webkit.WebResourceRequest request) {
+                return handleUrlKeepLocal(request == null || request.getUrl() == null
+                        ? null : request.getUrl().toString());
+            }
+
+            @Override
+            public boolean shouldOverrideUrlLoading(android.webkit.WebView v, String url) {
+                return handleUrlKeepLocal(url); // 旧 API 兜底
+            }
             private int errorRetries = 0;
 
             @Override
@@ -374,6 +403,38 @@ public class MainActivity extends Activity {
         // 附件/文件选择：官方前端用 <input type="file"> 选文件,Android WebView 必须实现
         // onShowFileChooser 才会弹系统文件选择器，否则点「添加附件」没有任何反应。
         webView.setWebChromeClient(new WebChromeClient() {
+            // v1.20.2-login-newwindow：window.open（登录页就是这条路）→ 系统浏览器。
+            // 拿目标 URL 的标准做法：挂一个临时 WebView 当靶子，让 Chromium 把首个地址交给它。
+            @Override
+            public boolean onCreateWindow(android.webkit.WebView view, boolean isDialog,
+                                          boolean isUserGesture, android.os.Message resultMsg) {
+                try {
+                    final android.webkit.WebView probe = new android.webkit.WebView(MainActivity.this);
+                    probe.setWebViewClient(new android.webkit.WebViewClient() {
+                        @Override
+                        public boolean shouldOverrideUrlLoading(android.webkit.WebView v, String url) {
+                            openExternalPage(url);
+                            try { v.destroy(); } catch (Throwable ignored) {}
+                            return true;
+                        }
+
+                        @Override
+                        public boolean shouldOverrideUrlLoading(android.webkit.WebView v,
+                                                                android.webkit.WebResourceRequest r) {
+                            return shouldOverrideUrlLoading(v, r == null || r.getUrl() == null
+                                    ? null : r.getUrl().toString());
+                        }
+                    });
+                    android.webkit.WebView.WebViewTransport transport =
+                            (android.webkit.WebView.WebViewTransport) resultMsg.obj;
+                    transport.setWebView(probe);
+                    resultMsg.sendToTarget();
+                    return true;
+                } catch (Throwable t) {
+                    Log.w(TAG, "onCreateWindow failed", t);
+                    return false;
+                }
+            }
             @Override
             public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback,
                                              FileChooserParams params) {
@@ -509,6 +570,39 @@ public class MainActivity extends Activity {
      * 就是被这个阈值漏过去的)。
      * ⚠️ 上游重建前端后此值可能变化 -- 出包前用上面那个脚本重测。
      */
+    // ==================== v1.20.2-login-newwindow ====================
+    /** 本机引擎地址（Web UI 与 OAuth 回调）必须留在 WebView 里；其余一律外部浏览器。 */
+    private boolean isLocalEngineUrl(String url) {
+        if (url == null) return true; // 拿不到地址就当本地，别把整页踢出去
+        String u = url.trim().toLowerCase(java.util.Locale.ROOT);
+        return u.startsWith("http://127.0.0.1:") || u.startsWith("http://localhost:")
+                || u.startsWith("https://127.0.0.1:") || u.startsWith("https://localhost:")
+                || u.startsWith("file:") || u.startsWith("about:") || u.startsWith("data:")
+                || u.startsWith("blob:") || u.startsWith("javascript:") || u.startsWith("content:")
+                || u.startsWith("chrome:");
+    }
+
+    /** 返回 true = 已拦截（交给外部浏览器）。 */
+    private boolean handleUrlKeepLocal(String url) {
+        if (isLocalEngineUrl(url)) return false;
+        openExternalPage(url);
+        return true;
+    }
+
+    /** 外部网页 → 系统浏览器；系统里没有浏览器就退回同一个 WebView（至少不会「点了没反应」）。 */
+    private void openExternalPage(String url) {
+        if (url == null || url.isEmpty()) return;
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+            Log.i(TAG, "external page -> system browser: " + url);
+        } catch (Throwable t) {
+            Log.w(TAG, "no external browser for " + url, t);
+            try { if (webView != null) webView.loadUrl(url); } catch (Throwable ignored) {}
+        }
+    }
+
     private static final int WEBVIEW_MIN_CHROME = 94;
 
     private void checkWebViewCompat() {
@@ -2296,6 +2390,7 @@ public class MainActivity extends Activity {
                             boolean layoutOnly = !full && dshrootLayoutChanged(internalBase);
                             fastSyncedThisBoot = !full;
                             String mode = full ? "dshroot" : (layoutOnly ? "dshroot-add" : "dshroot-fast");
+                            if (full) dropDshrootComplete(internalBase);
                             extractPayload(payload, null, mode);
                             writeDshrootComplete(internalBase);
                             if (revisionChanged) refreshInternalConfig(payload);
@@ -2310,6 +2405,7 @@ public class MainActivity extends Activity {
                             if (dshrootNeedsSync(externalRoot)) {
                                 boolean full = dshrootNeedsFullSync(externalRoot);
                                 boolean layoutOnly = !full && dshrootLayoutChanged(externalRoot);
+                                if (full) dropDshrootComplete(externalRoot);
                                 extractPayload(payload, externalRoot, full ? "dshroot" : (layoutOnly ? "dshroot-add" : "dshroot-fast"));
                                 writeDshrootComplete(externalRoot);
                             }
@@ -3286,6 +3382,18 @@ public class MainActivity extends Activity {
         }
     }
 
+    /**
+     * 全量解压前先删「完成标记」。
+     * 真机踩过：全量解压写到一半被打断（进程被杀 / 系统回收 / 用户强停），
+     * 但树里的 @deepseek-ai/dsh/package.json 已经是新版本 → dshKernelChanged() 判「同内核」→
+     * 下次启动只走 fast 同步（仅白名单）→ 旧文件永远留着（混装树），
+     * 表现就是引擎 import 到旧包直接拒启，而且「重新解压」也救不回（.complete 一直在）。
+     * 先删标记 ⇒ 下一次启动一定重新走全量，能自愈。
+     */
+    private void dropDshrootComplete(File dshrootBase) {
+        try { new File(dshrootBase, "dshroot/" + DSHROOT_COMPLETE).delete(); } catch (Throwable ignored) {}
+    }
+
     private void extractPayload(File destInternal, File externalRoot, String mode) throws IOException {
         // mode: "internal" = 只解压内部条目（runtime/bin/dshhome/rish,不含 dshroot）;
         //       "dshroot"  = 只解压 dshroot 条目（外部优先，回退内部）;
@@ -3387,6 +3495,13 @@ public class MainActivity extends Activity {
             // 「重新解压」走的是 mode="internal"（无 skipIfExists 保护）→ 会把模型配置覆盖回开发机模板，
             // 这就是「每次重新解压丢配置」的直接原因。
             if (!skipIfExists && isDshhomeUserFile(name) && target.exists()) skipIfExists = true;
+            // 0.2.2：dshhome/cordis.patch.yml 同时是「引擎与用户共写」的配置文档（欢迎语版本、
+            // 插件 insert / disabled、账号插件条目都写在这里）。全量解压把它覆盖回出厂 =
+            // 用户配置被吞（真机报障：「状态无法保存」+ 欢迎语重新弹 + 账号插件条目丢失）。
+            // 只有缺失、或文件里没有我们的 marker（说明被写坏）时才用 payload 版本覆盖。
+            if (!skipIfExists && "dshhome/cordis.patch.yml".equals(name) && target.exists()) {
+                try { if (readFileText(target).contains(PATCH_CONFIG_MARKER)) skipIfExists = true; } catch (Throwable ignored) {}
+            }
 
             if (skipIfExists) {
                 zis.closeEntry();

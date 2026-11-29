@@ -1,3 +1,66 @@
+## v2.0（2026-11-29）
+
+> 版本号从 1.20.1 直接跳到 **2.0**；versionCode **58**（上一版 57）；同签名覆盖安装，
+> 配置 / 会话 / 插件都不丢。**内核从 0.2.1-rc.2 升级到上游最新 0.2.2-rc.5**（旧法重建），
+> 并修掉三个真缺陷（其中一个会把虚拟屏打死）。
+>
+> 为什么隔了这么久才发：**GitHub 账号被冻结了**，直到最近才解冻；这期间攒下的改动一次性补发。
+
+### 一、内核 0.2.2-rc.5（旧法：hoisted 布局 + 0 原生模块）
+
+- 闭包 `npm install --ignore-scripts --omit=optional --no-audit --no-fund`（**不加 `--legacy-peer-deps`**，
+  否则 npm 不装 peer 依赖 → 真机「缺包 / 缺导出」）；装完逐个验证关键包在，共 663 包。
+- 19 个补丁文件全部重新落地：3 个上游逐字节未变直接沿用、1 个我们独有、6 个三方合并干净、
+  7 个冲突手工重打、1 个上游换文件名后移植（`dsh-subprocess-local/lib/runner-launch-*.js`）。
+- 本轮最容易漏的一条：上游把 rg 解析抽成新包 **`@deepseek-ai/dsh-util-ripgrep`**，
+  我们的「Android 用随包 `runtime/bin/rg`」补丁要**迁过去**（漏了就是端上 `grep`/`glob` 全废）。
+- 上游**原生实现**了我们原来的窄屏抽屉补丁（`data-sidebar-drawer` + 三条杠）→ 我们的自绘补丁已删除（避免双按钮）。
+- 剪枝后内核树 409 MB（0.2.1 是 220 MB）；**APK 162,006,797 B → 194,176,781 B（+20%）**。
+  体积来源已量化：全部是上游新增 27 个特性包各自带的嵌套依赖（`dup-size.py` 扫过，与顶层同名同版本的副本 = 0 处），
+  **不是我们改出来的，也没有安全的瘦身空间**（要小只能砍上游特性包）。
+
+### 二、修掉的真缺陷（都是真机撞出来的）
+
+1. **「全量解压被打断 → 混装树自锁」**（引擎起不来的真根因）
+   旧逻辑只看 `.complete` + 树里 `dsh/package.json` 的版本；全量解压写到一半被打断时，
+   `package.json` 已写成新版、旧 `.complete` 还在 → 之后永远判「同内核」→ 只走 fast 同步（仅白名单）→
+   旧文件永远留着。表现就是引擎 import 到旧包直接拒启，而且「重新解压」也救不回。
+   修法：**全量解压前先删 `.complete`**。
+   同时修：「重新解压」会把 `dshhome/cordis.patch.yml` 覆盖回出厂 → 用户看到「状态无法保存 + 欢迎语重弹 + 白屏」；
+   带我们 marker 的配置现在不再被覆盖。
+   真机复验：清数据后**内核自检全量校验（逐个 sha256）= 清单 38774 / 树 38775 / 缺失 0 / 不符 0 / 清单外 1（用户区）**；
+   对照修复前的混装树是「不符 49 / 清单外 19255」。
+2. **账号登录页黑屏 / 白屏**（社区会遇到的第一个坑）
+   DSH 前端点「登录」走 `window.open(https://platform.deepseek.com/dsh/authorize?…&theme=dark)`，
+   而 App 的 WebView 没实现 `onCreateWindow` → 新窗口被**静默丢弃**，用户看到的是被「等待登录」弹窗压暗的主页
+   （深色主题=全黑、浅色主题=白屏，所以看起来「和系统主题有关」）。
+   修法：`setSupportMultipleWindows(true)` + `onCreateWindow` + `shouldOverrideUrlLoading`，
+   **非本机引擎地址一律交给系统浏览器**（`127.0.0.1` 的 Web UI 与 `/oauth/callback` 仍留在 App 内）；
+   没有浏览器时退回同一个 WebView，不会「点了没反应」。compat（内嵌 GeckoView）用 `onLoadRequest` + DENY 等价实现。
+3. **虚拟屏「带网格截图」把特权核心打崩**（本轮新发现，最严重）
+   `/vscreen/see?grid=4` 直接 `Assertion failed: src == nullptr && gDefaultTypeface == nullptr` → **进程 Aborted**。
+   根因：核心跑在 `app_process` 里，没有 Application/资源上下文，`Canvas.drawText` 第一次调用就断言失败（abort 不能 try/catch）。
+   修法：行列编号改成 **3×5 方块点阵**（纯 `drawRect`，不碰 Typeface），指纹按红线升到 **`vs116-20261129`**。
+
+### 三、虚拟屏坐标修复（用户报的原始 bug：AI 截屏比例 ≠ 操作比例）
+
+- `see()` 的 `scaleX/scaleY` 改成**按真实帧尺寸算**（以前写死 1.0）；`status` 新增 `frameW/frameH`。
+- `/vscreen/tap`、`/vscreen/swipe` 支持**分数坐标** `fx/fy`（`fx1/fy1/fx2/fy2`），与绝对像素二选一；
+  **分数坐标对"模型把图缩放/压扁"免疫**，所以 AI 点它自己截图里看见的东西不再需要换算。
+- `see()?grid=N` 真的画 N×N 网格 + 行列编号（列 1..N，行 A..H），模型可以直接读「第几列第几行」再给分数坐标。
+- 插件面同步：`see` 带 `grid:true` 会传 `?grid=4`，输出文案改成「优先用分数坐标」；比例差 >1% 时多打一行 ⚠。
+- 真机判据（`tmp-diag/v1202/verify-vscreen-022.py`）**16 PASS / 0 FAIL**：
+  指纹 `vs116-20261129`｜网格线色像素 4203（真画出来了）｜截图尺寸==屏幕、`scaleX=scaleY=1.0`｜
+  分数坐标 tap 画面差 78.25%｜绝对像素点同一处→同一页（互差 0.0%）｜分数坐标 swipe 差 28.39%｜close 后 running=false。
+
+### 四、判据 / 工具链同步
+
+- 四份源码（`build/` `build-lite/` `build-compat/` `release-src/`）同步：白名单 +7 条、`.complete` 删除、
+  `cordis.patch.yml` 保护、`KernelSelfCheck` 账本新增 `mismatchPaths`、登录新窗口、网格方块点阵。
+- APK 白名单（`FORCE_OVERWRITE_PREFIXES`）新增：`dsh-util-ripgrep`、`dsh-api-session-controller`、
+  `node-addon-system/flock.js`、`node-addon-require-builtin`，以及上游摘出去的三个账号/Office 包路径（匹配不到也无害）。
+- **已知未做**：Lite / compat 本轮只做了包内校验（各 109 PASS），**未装机**；登录端到端要用户自己的账号点一次。
+
 ## v1.20.1（2026-10-18）
 
 - **会话列表恢复**：0.2.1-rc.2 内核把会话文件改成 `session.v4.jsonl.zstd`，App 的会话管理/会话修复脚本

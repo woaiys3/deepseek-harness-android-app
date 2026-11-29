@@ -2,6 +2,8 @@ package com.deepseek.harness.vscreen;
 
 import android.content.Context;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
@@ -51,7 +53,7 @@ public class Main {
      */
     // ⚠ 改过任何影响对外行为的核心代码（路由 / 参数 / 尺寸归一化等）都必须同时升这个值：
     // 只改代码不升指纹，App 就判不出"跑的是旧 core"，改动会静默失效。
-    static final String BUILD = "vs114-20261004";
+    static final String BUILD = "vs116-20261129";
 
     /**
      * 心跳看门狗（v1.13.12）。App 进程内的桥服务每 ~750ms 就来拉一次 /vscreen/status，
@@ -178,6 +180,8 @@ public class Main {
         final Object frameLock = new Object();
         Bitmap frame;             // 最新一帧（复用，读取方必须持锁拷贝）
         long frameTs;
+        volatile int frameW;      // 最新一帧的真实像素尺寸（与 width/height 不一致就说明抓帧被缩放/旋屏）
+        volatile int frameH;
         volatile boolean pumping = true;
         volatile boolean sawFrame = false;
 
@@ -259,6 +263,8 @@ public class Main {
     private static void copyImageToSession(Session s, Image img) {
         int w = img.getWidth();
         int h = img.getHeight();
+        s.frameW = w;
+        s.frameH = h;
         Image.Plane plane = img.getPlanes()[0];
         ByteBuffer buf = plane.getBuffer();
         int pixelStride = plane.getPixelStride();
@@ -538,7 +544,7 @@ public class Main {
         return sExternalRoot + "/vscreen";
     }
 
-    private static String see() {
+    private static String see(int grid) {
         Session s = currentSession();
         if (s == null) {
             return err("虚拟屏未创建，请先调用 /vscreen/create");
@@ -546,6 +552,11 @@ public class Main {
         Bitmap bmp = snapshotFrame(s);
         if (bmp == null) {
             return err("虚拟屏暂无画面（App 尚未渲染或屏幕刚创建）");
+        }
+        if (grid > 1) {
+            Bitmap gridded = withGrid(bmp, Math.min(8, grid));
+            bmp.recycle();
+            bmp = gridded;
         }
         File dir = new File(screenshotsDir());
         if (!dir.exists() && !dir.mkdirs()) {
@@ -560,15 +571,102 @@ public class Main {
             fos.close();
             int iw = bmp.getWidth();
             int ih = bmp.getHeight();
+            // 截图像素 → 虚拟屏逻辑坐标的真实换算系数。
+            // 正常情况就是 1.0/1.0（抓帧尺寸 == 建屏尺寸），但一旦不一致
+            // （旋屏、抓帧被缩放、显示尺寸变化），**必须如实回报** ——
+            // 以前这里写死 1.0，AI 拿到"比例不对"的截图就只能瞎猜，点偏是必然的。
+            double sx = iw > 0 ? s.width / (double) iw : 1.0;
+            double sy = ih > 0 ? s.height / (double) ih : 1.0;
             bmp.recycle();
             return "{\"ok\":true,\"path\":\"" + out.getAbsolutePath() + "\",\"displayId\":" + s.displayId
                     + ",\"screenW\":" + s.width + ",\"screenH\":" + s.height
                     + ",\"imageW\":" + iw + ",\"imageH\":" + ih
-                    + ",\"scaleX\":1.0,\"scaleY\":1.0}";
+                    + ",\"scaleX\":" + sx + ",\"scaleY\":" + sy
+                    + ",\"grid\":" + (grid > 1 ? Math.min(8, grid) : 0) + "}";
         } catch (Throwable t) {
             bmp.recycle();
             log("写 PNG 失败: " + out.getAbsolutePath(), t);
             return err("写截图失败: " + t);
+        }
+    }
+
+    /**
+     * 在截图上叠加 N×N 网格并标出每格起点的像素坐标。
+     *
+     * 目的：AI 看图定位时不必再"目测像素"，直接读格子/坐标标签即可；
+     * 即使模型侧把图片缩放或压扁，格子编号（行列）与标签依然是页面内的**分数位置**。
+     */
+    private static Bitmap withGrid(Bitmap src, int cells) {
+        Bitmap out = src.copy(Bitmap.Config.ARGB_8888, true);
+        if (out == null) {
+            return src;
+        }
+        Canvas canvas = new Canvas(out);
+        int w = out.getWidth();
+        int h = out.getHeight();
+        Paint line = new Paint();
+        line.setAntiAlias(true);
+        line.setStyle(Paint.Style.STROKE);
+        line.setStrokeWidth(Math.max(2f, Math.min(w, h) / 320f));
+        line.setColor(0xFF00E5FF);
+        // ⚠ 绝不在这里用 Canvas.drawText / measureText：本核心跑在 app_process 里，
+        // 框架默认字体没初始化 → 第一次 drawText 就 `Assertion failed: src == nullptr &&
+        // gDefaultTypeface == nullptr` → **整个特权进程 abort**（2026-11-29 真机实测，
+        // /vscreen/see?grid=4 直接把虚拟屏打死）。编号改用下面这套 3×5 方块点阵。
+        final int[][] glyph = {
+                {7, 5, 5, 5, 7}, // 0
+                {2, 6, 2, 2, 7}, // 1
+                {7, 1, 7, 4, 7}, // 2
+                {7, 1, 7, 1, 7}, // 3
+                {5, 5, 7, 1, 1}, // 4
+                {7, 4, 7, 1, 7}, // 5
+                {7, 4, 7, 5, 7}, // 6
+                {7, 1, 1, 1, 1}, // 7
+                {7, 5, 7, 5, 7}, // 8
+                {7, 5, 7, 1, 7}, // 9
+                {2, 5, 7, 5, 5}, // A
+                {6, 5, 6, 5, 6}, // B
+                {3, 4, 4, 4, 3}, // C
+                {6, 5, 5, 5, 6}, // D
+                {7, 4, 6, 4, 7}, // E
+                {7, 4, 6, 4, 4}  // F
+        };
+        int unit = Math.max(3, Math.min(w, h) / 200);   // 每个点阵方块边长
+        Paint dot = new Paint();
+        dot.setColor(0xFFFFEB3B);
+        Paint box = new Paint();
+        box.setColor(0x99000000);
+        for (int i = 1; i < cells; i++) {
+            float x = w * i / (float) cells;
+            float y = h * i / (float) cells;
+            canvas.drawLine(x, 0, x, h, line);
+            canvas.drawLine(0, y, w, y, line);
+        }
+        for (int i = 0; i < cells && i < 16; i++) {
+            float x = w * i / (float) cells;
+            float y = h * i / (float) cells;
+            // 列号 1..N（贴在每列顶边）
+            drawGlyph(canvas, glyph[Math.min(i + 1, 9)], x + 2 * unit, 2 * unit, unit, dot, box);
+            // 行号 A..（贴在每行左边）
+            drawGlyph(canvas, glyph[10 + i], 2 * unit, y + 2 * unit, unit, dot, box);
+        }
+        return out;
+    }
+
+    /** 画一个 3×5 点阵字符（纯 drawRect；绝不碰 Typeface —— 见 withGrid 里的崩溃说明）。 */
+    private static void drawGlyph(Canvas c, int[] rows, float left, float top, int unit,
+                                  Paint dot, Paint box) {
+        float gw = unit * 3f, gh = unit * 5f;
+        c.drawRect(left - unit / 2f, top - unit / 2f,
+                left + gw + unit / 2f, top + gh + unit / 2f, box);
+        for (int r = 0; r < 5; r++) {
+            int bits = rows[r];
+            for (int b = 0; b < 3; b++) {
+                if ((bits & (1 << (2 - b))) == 0) continue;
+                float px = left + b * unit;
+                float py = top + r * unit;
+                c.drawRect(px, py, px + unit, py + unit, dot);
+            }
         }
     }
 
@@ -603,6 +701,39 @@ public class Main {
 
     // ==================== 输入注入 ====================
 
+    /**
+     * 绝对像素 / 分数坐标二选一：给了 fx/fy 就按「比例 × 建屏尺寸」换算，否则用原始像素。
+     * 为什么要有分数坐标：AI 看到的截图可能被模型侧缩放或压扁成别的像素尺寸，
+     * 按截图上的像素直接点必偏；按比例点则与缩放无关（无障碍插件侧早已改用这套）。
+     */
+    private static float axis(String query, String fracKey, String pxKey, int extent) {
+        float f = qFloat(query, fracKey, -1f);
+        if (f >= 0f) {
+            if (f > 1f) f = 1f;
+            return f * extent;
+        }
+        return qFloat(query, pxKey, 0f);
+    }
+
+    private static String tap(String query) {
+        Session s = currentSession();
+        if (s == null) {
+            return err("虚拟屏未创建，请先调用 /vscreen/create");
+        }
+        return input("tap", fmt(axis(query, "fx", "x", s.width)), fmt(axis(query, "fy", "y", s.height)));
+    }
+
+    private static String swipe(String query) {
+        Session s = currentSession();
+        if (s == null) {
+            return err("虚拟屏未创建，请先调用 /vscreen/create");
+        }
+        return input("swipe",
+                fmt(axis(query, "fx1", "x1", s.width)), fmt(axis(query, "fy1", "y1", s.height)),
+                fmt(axis(query, "fx2", "x2", s.width)), fmt(axis(query, "fy2", "y2", s.height)),
+                String.valueOf(qInt(query, "dur", 300)));
+    }
+
     private static String input(String action, String... args) {
         Session s = currentSession();
         if (s == null) {
@@ -630,6 +761,7 @@ public class Main {
         return "{\"ok\":true,\"displayId\":" + s.displayId + ",\"running\":true,\"server\":true"
                 + ",\"build\":\"" + BUILD + "\""
                 + ",\"width\":" + s.width + ",\"height\":" + s.height
+                + ",\"frameW\":" + s.frameW + ",\"frameH\":" + s.frameH
                 + ",\"hasFrame\":" + s.sawFrame + "}";
     }
 
@@ -718,15 +850,14 @@ public class Main {
             } else if ("/vscreen/launch".equals(path)) {
                 body = launchApp(qStr(query, "pkg"));
             } else if ("/vscreen/see".equals(path)) {
-                body = see();
+                body = see(qInt(query, "grid", 0));
             } else if ("/vscreen/preview".equals(path)) {
                 body = preview();
             } else if ("/vscreen/tap".equals(path)) {
-                body = input("tap", fmt(qFloat(query, "x", 0)), fmt(qFloat(query, "y", 0)));
+                // 绝对像素 x/y 或分数坐标 fx/fy（0~1）二选一：分数坐标免疫截图被缩放/压扁。
+                body = tap(query);
             } else if ("/vscreen/swipe".equals(path)) {
-                body = input("swipe", fmt(qFloat(query, "x1", 0)), fmt(qFloat(query, "y1", 0)),
-                        fmt(qFloat(query, "x2", 0)), fmt(qFloat(query, "y2", 0)),
-                        String.valueOf(qInt(query, "dur", 300)));
+                body = swipe(query);
             } else if ("/vscreen/key".equals(path)) {
                 body = input("keyevent", String.valueOf(qInt(query, "keycode", 0)));
             } else if ("/vscreen/close".equals(path)) {
